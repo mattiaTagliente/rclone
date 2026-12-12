@@ -37,6 +37,9 @@ type fakeDrive struct {
 	files map[string]*drive.File
 	body  map[string]string
 	next  int
+	// onRestore runs once, under the lock, when a file is taken out of
+	// the trash: another process acting between a check and the restore
+	onRestore func(d *fakeDrive)
 }
 
 var (
@@ -160,8 +163,15 @@ func (d *fakeDrive) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if in.ModifiedTime != "" {
 			f.ModifiedTime = in.ModifiedTime
 		}
+		if in.Name != "" {
+			f.Name = in.Name
+		}
 		if _, ok := keys["trashed"]; ok {
 			f.Trashed = in.Trashed
+			if !f.Trashed && d.onRestore != nil {
+				d.onRestore(d)
+				d.onRestore = nil
+			}
 		}
 		if add := r.URL.Query().Get("addParents"); add != "" {
 			f.Parents = []string{add}
@@ -234,20 +244,58 @@ func TestInternalWriteIntoTrashedFile(t *testing.T) {
 	assert.Len(t, d.files, 1, "no duplicate")
 }
 
-// When the path holds another live file by then, the written one is left in
-// the trash rather than made a duplicate, and the other file is untouched.
-func TestInternalWriteIntoTrashedFileWrittenAnew(t *testing.T) {
-	d := &fakeDrive{files: map[string]*drive.File{
-		"id1": fakeFile("id1", "f", "rootID", true),
-		"id2": fakeFile("id2", "f", "rootID", false),
-	}, body: map[string]string{"id1": "v1", "id2": "other"}}
-	f := newFakeDriveFs(t, d)
-	o := heldObject(t, f, "f", "id1", "rootID")
+// When the path is occupied by then (a live file, a folder, or an object
+// made between the check and the restore), the written file is restored
+// beside it under a free from-name, the occupant untouched: never left in
+// the trash, never a duplicate at the path.
+func TestInternalWriteIntoTrashedFileOccupied(t *testing.T) {
+	mt := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	folder := func(id, name string) *drive.File {
+		return &drive.File{Id: id, Name: name, Parents: []string{"rootID"}, MimeType: driveFolderType}
+	}
+	for _, tc := range []struct {
+		name      string
+		occupant  *drive.File // live at the path before the write
+		madeLater *drive.File // made at the path between the check and the restore
+		taken     []string    // from-names already live
+		want      string
+	}{
+		{name: "file", occupant: fakeFile("id2", "f.tar.gz", "rootID", false), want: "f.from-20261212.tar.gz"},
+		{name: "folder", occupant: folder("id2", "f.tar.gz"), want: "f.from-20261212.tar.gz"},
+		{name: "race", madeLater: fakeFile("id2", "f.tar.gz", "rootID", false), want: "f.from-20261212.tar.gz"},
+		{name: "taken", occupant: fakeFile("id2", "f.tar.gz", "rootID", false), taken: []string{"f.from-20261212.tar.gz"}, want: "f.from-20261212-2.tar.gz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &fakeDrive{files: map[string]*drive.File{"id1": fakeFile("id1", "f.tar.gz", "rootID", true)}, body: map[string]string{"id1": "v1"}}
+			if tc.occupant != nil {
+				d.files["id2"] = tc.occupant
+			}
+			for i, n := range tc.taken {
+				id := fmt.Sprintf("tk%d", i)
+				d.files[id] = fakeFile(id, n, "rootID", false)
+			}
+			if tc.madeLater != nil {
+				d.onRestore = func(d *fakeDrive) { d.files["id2"] = tc.madeLater }
+			}
+			f := newFakeDriveFs(t, d)
+			o := heldObject(t, f, "f.tar.gz", "id1", "rootID")
 
-	require.NoError(t, copyOver(t, f, o, "v2-newer", time.Now()))
-	assert.True(t, d.files["id1"].Trashed)
-	assert.False(t, d.files["id2"].Trashed)
-	assert.Equal(t, "other", d.body["id2"])
+			require.NoError(t, copyOver(t, f, o, "v2-newer", mt))
+			assert.False(t, d.files["id1"].Trashed, "the written file is not left in the trash")
+			assert.Equal(t, tc.want, d.files["id1"].Name, "it is kept beside the occupant")
+			assert.Equal(t, "v2-newer", d.body["id1"])
+			assert.Equal(t, mt.Format(timeFormatOut), d.files["id1"].ModifiedTime)
+			assert.Equal(t, "f.tar.gz", d.files["id2"].Name, "the occupant keeps the path")
+			assert.False(t, d.files["id2"].Trashed)
+			live := 0
+			for _, x := range d.files {
+				if x.Name == "f.tar.gz" && !x.Trashed {
+					live++
+				}
+			}
+			assert.Equal(t, 1, live, "one live object at the path")
+		})
+	}
 }
 
 // A write through an object another process deleted for good fails 404 once
@@ -288,5 +336,12 @@ func TestInternalGoneOnUpdate(t *testing.T) {
 	other := fmt.Errorf("boom")
 	assert.Equal(t, other, o.goneOnUpdate(other))
 	assert.False(t, o.gone)
-	assert.Equal(t, "trashed=false and name='it\\'s' and 'p' in parents and mimeType!='"+driveFolderType+"'", liveNameQuery("it's", "p"))
+	assert.Equal(t, "trashed=false and name='it\\'s' and 'p' in parents", liveNameQuery("it's", "p"), "folders are occupants too")
+	for _, tc := range []struct {
+		name string
+		n    int
+		want string
+	}{{"a.tar.gz", 1, "a.from-20261212.tar.gz"}, {"a", 2, "a.from-20261212-2"}, {".env", 1, ".env.from-20261212"}} {
+		assert.Equal(t, tc.want, fromName(tc.name, "2026-12-12T08:00:00.000Z", tc.n), "as Sherlock's from_name")
+	}
 }

@@ -12,17 +12,21 @@ package drive
 // So, after an update, an object the answer reports trashed is a write made
 // after another process's delete: it is restored to its folder, keeping the
 // write's modification time, as a write made once the delete is known
-// creates the file anew. When its folder already holds another live object
-// of that name (the path was written anew meanwhile), the object is left in
-// the trash rather than made a duplicate. An update that fails 404 marks the
-// object gone and asks for a retry: the retry puts the content at the path,
-// updating what lives there now or creating it.
+// creates the file anew. When its path is occupied by then (another live
+// file or a folder of that name), the written file is restored beside it
+// under a from-name, name.from-<YYYYMMDD>.ext, the name Sherlock's pool
+// restore gives a file whose path is taken: never left in the trash, never
+// made a duplicate. An update that fails 404 marks the object gone and asks
+// for a retry: the retry puts the content at the path, updating what lives
+// there now or creating it.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
@@ -30,16 +34,15 @@ import (
 	"google.golang.org/api/googleapi"
 )
 
-// liveNameQuery is the query that lists the live files named name in folder
-// parentID.
+// liveNameQuery is the query that lists the live objects, files and folders
+// alike, named name in folder parentID.
 func liveNameQuery(name, parentID string) string {
-	return fmt.Sprintf("trashed=false and name='%s' and '%s' in parents and mimeType!='%s'",
-		escapeQueryName(name), parentID, driveFolderType)
+	return fmt.Sprintf("trashed=false and name='%s' and '%s' in parents", escapeQueryName(name), parentID)
 }
 
-// liveSibling returns the ID of a live file other than id named name in
-// folder parentID, or "".
-func (f *Fs) liveSibling(ctx context.Context, name, parentID, id string) (string, error) {
+// liveOccupant returns the ID of a live object other than id, a file or a
+// folder, named name in folder parentID, or "".
+func (f *Fs) liveOccupant(ctx context.Context, name, parentID, id string) (string, error) {
 	var files *drive.FileList
 	err := f.pacer.Call(func() (bool, error) {
 		var err error
@@ -66,38 +69,116 @@ func (f *Fs) liveSibling(ctx context.Context, name, parentID, id string) (string
 	return "", nil
 }
 
-// untrashWritten is called with the info a file update returned (after the
-// folder check of keepOutOfTrash). When the file itself is trashed it
-// restores it in its folder with modTime, unless the folder holds another
-// live file of that name, and returns the restored info; else info itself.
-func (f *Fs) untrashWritten(ctx context.Context, remote string, info *drive.File, modTime string) (*drive.File, error) {
-	if info == nil || !info.Trashed || f.opt.TrashedOnly || len(info.Parents) != 1 {
-		return info, nil
+// fromName is the n-th from-name of name for a version modified at modTime:
+// name.from-<YYYYMMDD>.ext, then name.from-<YYYYMMDD>-2.ext and so on. The
+// extension is everything after the first dot, as in Sherlock's from_name.
+func fromName(name, modTime string, n int) string {
+	day := ""
+	if len(modTime) >= 10 {
+		day = strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, modTime[:10])
 	}
-	parentID := actualID(info.Parents[0])
-	other, err := f.liveSibling(ctx, info.Name, parentID, info.Id)
-	if err != nil {
-		return nil, fmt.Errorf("checking the folder of %q before restoring it from the trash: %w", remote, err)
+	if day == "" {
+		day = time.Now().UTC().Format("20060102")
 	}
-	if other != "" {
-		fs.Errorf(remote, "the file was trashed by another process before this write reached it and its path now holds another file (%s): leaving the written file %s in the trash", other, info.Id)
-		return info, nil
+	stem, ext := name, ""
+	if !strings.HasPrefix(name, ".") {
+		if i := strings.Index(name, "."); i >= 0 {
+			stem, ext = name[:i], name[i+1:]
+		}
 	}
-	fs.Logf(remote, "the file was trashed by another process before this write reached it: restoring it from the trash")
+	out := stem + ".from-" + day
+	if n > 1 {
+		out += fmt.Sprintf("-%d", n)
+	}
+	if ext != "" {
+		out += "." + ext
+	}
+	return out
+}
+
+// freeFromName returns the first from-name of name no live object other
+// than id holds in folder parentID.
+func (f *Fs) freeFromName(ctx context.Context, name, parentID, id, modTime string) (string, error) {
+	for n := 1; n < 100; n++ {
+		cand := fromName(name, modTime, n)
+		other, err := f.liveOccupant(ctx, cand, parentID, id)
+		if err != nil {
+			return "", err
+		}
+		if other == "" {
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("no free from-name beside %q", name)
+}
+
+// restoreAs takes the file id out of the trash with modTime, renamed to
+// name unless name is "".
+func (f *Fs) restoreAs(ctx context.Context, id, name, modTime string) (*drive.File, error) {
+	upd := &drive.File{
+		Trashed:         false,
+		ModifiedTime:    modTime,
+		ForceSendFields: []string{"Trashed"},
+	}
+	if name != "" {
+		upd.Name = name
+	}
 	var restored *drive.File
-	err = f.pacer.Call(func() (bool, error) {
-		restored, err = f.svc.Files.Update(actualID(info.Id), &drive.File{
-			Trashed:         false,
-			ModifiedTime:    modTime,
-			ForceSendFields: []string{"Trashed"},
-		}).
+	err := f.pacer.Call(func() (bool, error) {
+		var err error
+		restored, err = f.svc.Files.Update(actualID(id), upd).
 			Fields(f.getFileFields(ctx)).
 			SupportsAllDrives(true).
 			Context(ctx).Do()
 		return f.shouldRetry(ctx, err)
 	})
+	return restored, err
+}
+
+// untrashWritten is called with the info a file update returned (after the
+// folder check of keepOutOfTrash). When the file itself is trashed it
+// restores it with modTime: at its path when that is free, else beside it
+// under a free from-name, and returns the restored info; else info itself.
+func (f *Fs) untrashWritten(ctx context.Context, remote string, info *drive.File, modTime string) (*drive.File, error) {
+	if info == nil || !info.Trashed || f.opt.TrashedOnly || len(info.Parents) != 1 {
+		return info, nil
+	}
+	parentID := actualID(info.Parents[0])
+	other, err := f.liveOccupant(ctx, info.Name, parentID, info.Id)
 	if err != nil {
-		return nil, fmt.Errorf("restoring %q from the trash: %w", remote, err)
+		return nil, fmt.Errorf("checking the folder of %q before restoring it from the trash: %w", remote, err)
+	}
+	if other == "" {
+		fs.Logf(remote, "the file was trashed by another process before this write reached it: restoring it from the trash")
+		restored, err := f.restoreAs(ctx, info.Id, "", modTime)
+		if err != nil {
+			return nil, fmt.Errorf("restoring %q from the trash: %w", remote, err)
+		}
+		// Drive has no conditional restore: an object made at the path
+		// between the check and the restore is now its duplicate, so look
+		// again and step aside when one is there. Two writers restoring
+		// at once may both step aside: the path is then free, nothing lost.
+		other, err = f.liveOccupant(ctx, info.Name, parentID, info.Id)
+		if err != nil {
+			return nil, fmt.Errorf("checking the folder of %q after restoring it from the trash: %w", remote, err)
+		}
+		if other == "" {
+			return restored, nil
+		}
+	}
+	beside, err := f.freeFromName(ctx, info.Name, parentID, info.Id, modTime)
+	if err != nil {
+		return nil, fmt.Errorf("naming %q beside the object at its path: %w", remote, err)
+	}
+	fs.Errorf(remote, "the file was trashed by another process before this write reached it and its path now holds another object (%s): the written file %s is kept beside it as %q", other, info.Id, beside)
+	restored, err := f.restoreAs(ctx, info.Id, beside, modTime)
+	if err != nil {
+		return nil, fmt.Errorf("restoring %q from the trash as %q: %w", remote, beside, err)
 	}
 	return restored, nil
 }

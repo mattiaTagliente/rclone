@@ -908,6 +908,7 @@ type Object struct {
 	sha1sum    string // sha1sum of the object
 	sha256sum  string // sha256sum of the object
 	v2Download bool   // generate v2 download link ondemand
+	gone       bool   // an update failed 404: the next one puts the content at the path
 }
 
 // Directory describes a drive directory
@@ -4649,6 +4650,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		}
 		return nil
 	}
+	if o.gone {
+		return o.putAnew(ctx, in, src, options...)
+	}
 	srcMimeType := fs.MimeType(ctx, src)
 	updateInfo := &drive.File{
 		MimeType:     srcMimeType,
@@ -4662,13 +4666,17 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 
 	info, err := o.baseObject.update(ctx, updateInfo, srcMimeType, in, src)
 	if err != nil {
-		return err
+		return o.goneOnUpdate(err)
 	}
 	err = updateMetadata(ctx, info)
 	if err != nil {
 		return err
 	}
 	info, err = o.fs.fileOutOfTrash(ctx, o.remote, info)
+	if err != nil {
+		return err
+	}
+	info, err = o.fs.untrashWritten(ctx, o.remote, info, updateInfo.ModifiedTime)
 	if err != nil {
 		return err
 	}
